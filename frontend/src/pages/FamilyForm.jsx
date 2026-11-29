@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import MobileShell from '../components/MobileShell';
 import StepDots from '../components/StepDots';
 import FamilyMemberForm, { emptyFamilyMember, validateMember } from '../components/FamilyMemberForm';
@@ -89,6 +89,8 @@ function mobileErrorMsg(code) {
 
 export default function FamilyForm() {
   const navigate = useNavigate();
+  const [memberLoading, setMemberLoading] = useState(() => Boolean(localStorage.getItem('member_token')));
+  const [memberName, setMemberName] = useState('');
   const [step, setStep] = useState(1);
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
@@ -160,6 +162,42 @@ export default function FamilyForm() {
     });
   }, [step, fieldErrors, memberErrors, confirmationError]);
 
+  useEffect(() => {
+    const token = localStorage.getItem('member_token');
+    if (!token) {
+      setMemberLoading(false);
+      return undefined;
+    }
+    let active = true;
+    api.get('/member/profile', { headers: { Authorization: `Bearer ${token}` } })
+      .then(({ data }) => {
+        if (!active) return;
+        const family = data.data.family;
+        setMainMember((current) => ({ ...current, ...(family.mainMember || {}) }));
+        setCurrentAddress({ ...emptyAddress(), ...(family.address?.current || {}) });
+        setPermanentAddress({ ...emptyAddress(), ...(family.address?.permanent || {}) });
+        setSameAsCurrent(Boolean(family.address?.sameAsCurrent));
+        setFamilyMembers((family.familyMembers || []).map((member, index) => ({
+          ...member,
+          _formId: String(member._id || `member-${index}`),
+        })));
+        setBusinessWork((current) => ({ ...current, ...(family.businessWork || {}) }));
+        setAdditionalInfo((current) => ({ ...current, ...(family.additionalInfo || {}) }));
+        setMemberName(family.mainMember?.fullName || '');
+        setStep(3);
+      })
+      .catch(() => {
+        if (!active) return;
+        localStorage.removeItem('member_token');
+        setError('Your member login has expired. Please log in again.');
+        navigate('/', { replace: true });
+      })
+      .finally(() => {
+        if (active) setMemberLoading(false);
+      });
+    return () => { active = false; };
+  }, [navigate]);
+
   const showFieldError = (field) => fieldErrors[field]
     ? <div className={errCls} role="alert">{fieldErrors[field]}</div>
     : null;
@@ -187,9 +225,12 @@ export default function FamilyForm() {
 
   const validateStep1 = () => {
     setFieldErrors({});
-    setStep1Touched({ fullName: true, mobileNumber: true, email: true, whatsappNumber: true });
+    setStep1Touched({ fullName: true, dateOfBirth: true, mobileNumber: true, email: true, whatsappNumber: true });
 
     if (fullNameCode) return failField('main-fullName', nameErrorMsg(fullNameCode, 'Full name'), 1);
+    if (!mainMember.dateOfBirth || mainMember.dateOfBirth > new Date().toISOString().slice(0, 10)) {
+      return failField('main-dateOfBirth', 'Please enter a valid date of birth.', 1);
+    }
     if (mobileCode) return failField('main-mobileNumber', mobileErrorMsg(mobileCode), 1);
     if (!mainMember.gender) {
       return failField('main-gender', 'Please select your gender.', 1);
@@ -408,8 +449,16 @@ export default function FamilyForm() {
         additionalInfo: cleanAI,
         confirmed,
       };
-      const { data } = await api.post('/family/submit', payload);
-      navigate('/success', { state: data.data });
+      const memberToken = localStorage.getItem('member_token');
+      if (memberToken) {
+        const { data } = await api.put('/member/profile', payload, {
+          headers: { Authorization: `Bearer ${memberToken}` },
+        });
+        navigate('/success', { state: { submissionId: data.data.family.submissionId, updated: true } });
+      } else {
+        const { data } = await api.post('/family/submit', payload);
+        navigate('/success', { state: data.data });
+      }
     } catch (err) {
       setError(err.response?.data?.message || 'Submission failed. Please try again.');
     } finally {
@@ -417,9 +466,26 @@ export default function FamilyForm() {
     }
   };
 
+  if (memberLoading) {
+    return <MobileShell><div className="rounded-2xl bg-white p-8 text-center text-sm font-semibold text-brand-700">Loading your saved member details…</div></MobileShell>;
+  }
+
   return (
     <MobileShell>
       <div className="bg-white rounded-2xl shadow-md p-5">
+        <div className="mb-4 flex items-center justify-between gap-3 text-xs">
+          {localStorage.getItem('member_token') ? (
+            <>
+              <span className="font-semibold text-gray-600">Member: {memberName}</span>
+              <button type="button" className="font-bold text-brand-700 hover:underline" onClick={() => {
+                localStorage.removeItem('member_token');
+                navigate('/', { replace: true });
+              }}>Log out</button>
+            </>
+          ) : (
+            <Link to="/" className="ml-auto font-bold text-brand-700 hover:underline">Existing member login</Link>
+          )}
+        </div>
         <StepDots current={step} total={4} />
 
         {error && <div className="mb-4 rounded-lg bg-red-50 text-red-700 border border-red-200 p-3 text-sm">{error}</div>}
@@ -442,7 +508,7 @@ export default function FamilyForm() {
               )}
               {showFieldError('main-fullName')}
             </Field>
-            <Field label="Date of Birth"><input type="date" className={inputCls} value={mainMember.dateOfBirth} onChange={(e) => setMM('dateOfBirth', e.target.value)} /></Field>
+            <Field label="Date of Birth" required><input type="date" className={inputCls} required max={new Date().toISOString().slice(0, 10)} value={mainMember.dateOfBirth} onChange={(e) => setMM('dateOfBirth', e.target.value)} />{showFieldError('main-dateOfBirth')}</Field>
             <Field label="Father's Name"><input className={inputCls} placeholder="Enter father's name" value={mainMember.fatherName} onChange={(e) => setMM('fatherName', e.target.value.trimStart())} /></Field>
             <Field label="Mother's Name"><input className={inputCls} placeholder="Enter mother's name" value={mainMember.motherName} onChange={(e) => setMM('motherName', e.target.value.trimStart())} /></Field>
             <Field label="Gender" required>

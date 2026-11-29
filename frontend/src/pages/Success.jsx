@@ -11,7 +11,7 @@ export default function Success() {
       <MobileShell>
         <div className="bg-white rounded-2xl shadow-md p-8 text-center">
           <p className="text-gray-600 mb-4">No submission found.</p>
-          <button onClick={() => navigate('/')} className="text-brand-600 font-semibold">Go back home</button>
+          <button onClick={() => navigate('/form')} className="text-brand-600 font-semibold">Go back to the form</button>
         </div>
       </MobileShell>
     );
@@ -26,10 +26,12 @@ export default function Success() {
             ✓
           </div>
           <h1 className="font-serif font-bold text-navy-900 text-2xl mb-3 leading-snug">
-            INFORMATION SUBMITTED SUCCESSFULLY
+            {state.updated ? 'MEMBER DETAILS UPDATED SUCCESSFULLY' : 'INFORMATION SUBMITTED SUCCESSFULLY'}
           </h1>
           <p className="text-sm text-gray-500 mb-6">
-            Thank you for providing your information. Your information has been successfully recorded.
+            {state.updated
+              ? 'Your saved member and family details have been updated.'
+              : 'Thank you for providing your information. Your information has been successfully recorded.'}
           </p>
 
           <div className="bg-brand-50 rounded-xl p-4 mb-6">
@@ -38,7 +40,7 @@ export default function Success() {
           </div>
 
           <button
-            onClick={() => navigate('/')}
+            onClick={() => navigate('/form')}
             className="w-full rounded-lg bg-brand-600 text-white font-semibold py-3 hover:bg-brand-700"
           >
             Close
