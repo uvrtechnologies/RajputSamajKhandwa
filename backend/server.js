@@ -12,6 +12,7 @@ const adminRoutes = require('./routes/adminRoutes');
 const backupRoutes = require('./routes/backupRoutes');
 const excelRoutes = require('./routes/excelRoutes');
 const userRoutes = require('./routes/userRoutes');
+const memberRoutes = require('./routes/memberRoutes');
 const { startBackupScheduler, stopBackupScheduler } = require('./services/backupScheduler');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 
@@ -93,6 +94,12 @@ app.use('/api/users', (req, res, next) => {
   }
   return next();
 }, userRoutes);
+app.use('/api/member', (req, res, next) => {
+  if (!isDBConnected()) {
+    return res.status(503).json({ success: false, message: 'Database not connected. Member services are unavailable.' });
+  }
+  return next();
+}, memberRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

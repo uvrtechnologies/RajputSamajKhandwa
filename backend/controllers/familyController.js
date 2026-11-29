@@ -1,5 +1,6 @@
 const Family = require('../models/Family');
 const { generateSubmissionId } = require('../utils/generateKey');
+const { normalizeIndianMobile, normalizeDateOfBirth, mobileLookupPattern } = require('../services/memberIdentity');
 
 const MARRIED_RELATIONSHIPS = ['Husband', 'Wife', 'Grandfather', 'Grandmother', 'Father', 'Mother'];
 const NEW_EDUCATION_LEVELS = ['School', 'College', 'Diploma', 'Professional Degree', 'Master Degree', 'Other Special'];
@@ -245,6 +246,28 @@ function trimAdditionalInfo(ai) {
   return out;
 }
 
+function isSubmissionIdDuplicate(error) {
+  if (error.code !== 11000) return false;
+  return Boolean(
+    error.keyPattern?.submissionId
+    || error.keyValue?.submissionId
+    || String(error.message || '').includes('submissionId_1')
+  );
+}
+
+async function createFamilyWithUniqueSubmissionId(record, villageName) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return await Family.create({
+        ...record,
+        submissionId: generateSubmissionId(villageName),
+      });
+    } catch (error) {
+      if (!isSubmissionIdDuplicate(error) || attempt === 4) throw error;
+    }
+  }
+}
+
 async function submitFamily(req, res, next) {
   try {
     const { mainMember, familyMembers, businessWork, additionalInfo, address, confirmed } = req.body;
@@ -287,6 +310,23 @@ async function submitFamily(req, res, next) {
     }
     const mobileErr = validateIndianMobile(mainMember.mobileNumber);
     if (mobileErr) return res.status(400).json({ success: false, message: mobileErr });
+    const memberMobile = normalizeIndianMobile(mainMember.mobileNumber);
+    if (!memberMobile) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid 10-digit Indian mobile number.' });
+    }
+    const memberDateOfBirth = normalizeDateOfBirth(mainMember.dateOfBirth);
+    if (!memberDateOfBirth) {
+      return res.status(400).json({ success: false, message: 'Date of birth is required and must be valid.' });
+    }
+    const existingMember = await Family.findOne({
+      'mainMember.mobileNumber': mobileLookupPattern(memberMobile.nationalNumber),
+    }).select('_id').lean();
+    if (existingMember) {
+      return res.status(409).json({
+        success: false,
+        message: 'This mobile number is already registered. Please use member login or contact the Samaj administrator.',
+      });
+    }
 
     if (mainMember.email) {
       const emailTrimmed = String(mainMember.email).trim();
@@ -459,6 +499,7 @@ async function submitFamily(req, res, next) {
       fullName: finalFullName,
       maritalStatus: finalMarital,
       mobileNumber: String(mainMember.mobileNumber || '').trim(),
+      dateOfBirth: memberDateOfBirth,
       whatsappNumber: String(mainMember.whatsappNumber || '').trim(),
       email: String(mainMember.email || '').trim(),
       fatherName: String(mainMember.fatherName || '').trim(),
@@ -492,8 +533,7 @@ async function submitFamily(req, res, next) {
     }
     const cleanedAI = trimAdditionalInfo(additionalInfo);
 
-    const family = await Family.create({
-      submissionId: generateSubmissionId(),
+    const family = await createFamilyWithUniqueSubmissionId({
       mainMember: cleanedMainMember,
       familyMembers: cleanedMembers,
       businessWork: cleanedBW,
@@ -502,7 +542,7 @@ async function submitFamily(req, res, next) {
       address: cleanedAddress,
       status: 'Submitted',
       submittedAt: new Date(),
-    });
+    }, cleanedAddress.current?.village);
 
     return res.status(201).json({
       success: true,
