@@ -17,10 +17,11 @@
 const BackupRun = require('../models/BackupRun');
 const { loadExportFamilies } = require('./familyExport');
 const { buildFamilyWorkbookBuffer } = require('./familyWorkbook');
-const { getBackupConfig, isDriveConfigured, missingDriveVariables } = require('./backupConfig');
+const { XLSX_MIME, getBackupConfig, isDriveConfigured, missingDriveVariables } = require('./backupConfig');
 const drive = require('./googleDrive');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ACTIVE_BACKUP_LOCK = 'google-drive-family-backup';
 
 // Guards against a second run starting while one is in flight in this process.
 let inProcessLock = false;
@@ -61,6 +62,14 @@ async function hasActiveRun(config) {
   return Boolean(active);
 }
 
+async function clearStaleLock(config) {
+  const staleBefore = new Date(Date.now() - config.lockMinutes * 60 * 1000);
+  await BackupRun.updateMany(
+    { status: 'running', lockKey: ACTIVE_BACKUP_LOCK, startedAt: { $lte: staleBefore } },
+    { $unset: { lockKey: 1 } }
+  );
+}
+
 /**
  * Uploads (creating the file on the first run, updating it afterwards) and
  * verifies the stored size. Returns the id and size Drive reported.
@@ -87,21 +96,38 @@ async function uploadWithRetry({ driveClient, config, buffer }) {
         throw backupError('UPLOAD_NO_FILE_ID', 'Google Drive did not return a file id for the backup.');
       }
 
-      let driveSizeBytes = uploaded.size != null ? Number(uploaded.size) : null;
-      if (driveSizeBytes == null) {
-        const meta = await drive.getFileMetadata(driveClient, uploaded.id);
-        driveSizeBytes = meta && meta.size != null ? Number(meta.size) : null;
+      const metadata = await drive.getFileMetadata(driveClient, uploaded.id);
+      if (!metadata || metadata.id !== uploaded.id || metadata.trashed) {
+        throw backupError('UPLOAD_VERIFY_FAILED', 'Google Drive could not verify the uploaded backup file.');
       }
+      if (
+        metadata.name !== config.fileName ||
+        metadata.mimeType !== XLSX_MIME ||
+        !Array.isArray(metadata.parents) ||
+        !metadata.parents.includes(config.folderId)
+      ) {
+        throw backupError('UPLOAD_LOCATION_MISMATCH', 'The uploaded file does not match the configured backup.');
+      }
+      if (metadata.size == null || !Number.isFinite(Number(metadata.size))) {
+        throw backupError('UPLOAD_SIZE_UNVERIFIED', 'Google Drive did not report the uploaded file size.');
+      }
+      const driveSizeBytes = Number(metadata.size);
+
       // Drive must report exactly the bytes we uploaded, otherwise it is a failure.
-      if (driveSizeBytes != null && driveSizeBytes !== buffer.length) {
+      if (driveSizeBytes !== buffer.length) {
         throw backupError(
           'UPLOAD_SIZE_MISMATCH',
           `Google Drive reports ${driveSizeBytes} bytes but ${buffer.length} bytes were uploaded.`
         );
       }
 
+      const action = existing ? 'updated' : 'created';
+      console.log(
+        `[backup] Drive upload verified: ${action} ${metadata.name} ` +
+          `(id=${metadata.id}, ${driveSizeBytes} bytes, attempt=${attempt})`
+      );
       return {
-        fileId: uploaded.id,
+        fileId: metadata.id,
         sizeBytes: buffer.length,
         driveSizeBytes,
         updated: Boolean(existing),
@@ -109,9 +135,13 @@ async function uploadWithRetry({ driveClient, config, buffer }) {
       };
     } catch (error) {
       lastError = error;
+      console.warn(
+        `[backup] upload attempt ${attempt}/${config.maxAttempts} failed ` +
+          `(code=${error.code || 'BACKUP_FAILED'}, type=${error.name || 'Error'})`
+      );
       if (attempt < config.maxAttempts) {
         const backoffMs = Math.min(2 ** (attempt - 1), 8) * 1000;
-        console.warn(`[backup] upload attempt ${attempt} failed (${error.message}); retrying in ${backoffMs}ms`);
+        console.warn(`[backup] retrying upload in ${backoffMs}ms`);
         await sleep(backoffMs);
       }
     }
@@ -138,21 +168,41 @@ async function runBackup({ trigger = 'manual', driveClient, config = getBackupCo
   if (inProcessLock) {
     throw backupError('ALREADY_RUNNING', 'A backup is already running.', 409);
   }
-  if (await hasActiveRun(config)) {
-    throw backupError('ALREADY_RUNNING', 'A backup is already running.', 409);
-  }
 
   inProcessLock = true;
   const startedAt = new Date();
-  const run = await BackupRun.create({ trigger, status: 'running', startedAt, fileName: config.fileName });
-  console.log(`[backup] started (trigger=${trigger}, run=${run._id})`);
+  let run = null;
 
   try {
+    await clearStaleLock(config);
+    if (await hasActiveRun(config)) {
+      throw backupError('ALREADY_RUNNING', 'A backup is already running.', 409);
+    }
+
+    try {
+      run = await BackupRun.create({
+        trigger,
+        status: 'running',
+        startedAt,
+        fileName: config.fileName,
+        lockKey: ACTIVE_BACKUP_LOCK,
+      });
+    } catch (error) {
+      if (error.code === 11000) {
+        throw backupError('ALREADY_RUNNING', 'A backup is already running.', 409);
+      }
+      throw error;
+    }
+    console.log(`[backup] started (trigger=${trigger}, run=${run._id})`);
+
     const client = driveClient || drive.createDriveClient(config);
 
     // One query, then the same builder the admin download uses.
     const families = await loadExportFamilies();
+    console.log(`[backup] database export completed: ${families.length} submitted family records`);
+
     const buffer = await buildFamilyWorkbookBuffer(families);
+    console.log(`[backup] Excel workbook generated: ${buffer.length} bytes`);
 
     const result = await uploadWithRetry({ driveClient: client, config, buffer });
 
@@ -165,6 +215,7 @@ async function runBackup({ trigger = 'manual', driveClient, config = getBackupCo
     run.driveSizeBytes = result.driveSizeBytes;
     run.recordCount = families.length;
     run.attempts = result.attempts;
+    run.lockKey = null;
     await run.save();
 
     console.log(
@@ -173,14 +224,27 @@ async function runBackup({ trigger = 'manual', driveClient, config = getBackupCo
     );
     return run;
   } catch (error) {
-    const finishedAt = new Date();
-    run.status = 'failed';
-    run.finishedAt = finishedAt;
-    run.durationMs = finishedAt - startedAt;
-    run.errorCode = error.code || 'BACKUP_FAILED';
-    run.errorMessage = String(error.message || error).slice(0, 500);
-    await run.save().catch(() => {});
-    console.error(`[backup] FAILED (trigger=${trigger}): ${run.errorCode} — ${run.errorMessage}`);
+    if (run) {
+      const finishedAt = new Date();
+      run.status = 'failed';
+      run.finishedAt = finishedAt;
+      run.durationMs = finishedAt - startedAt;
+      run.errorCode = error.code || 'BACKUP_FAILED';
+      run.errorMessage = String(error.message || error).slice(0, 500);
+      run.lockKey = null;
+      try {
+        await run.save();
+      } catch (saveError) {
+        console.error(
+          `[backup] failed to persist failure status ` +
+            `(code=${saveError.code || 'BACKUP_FAILED'}, type=${saveError.name || 'Error'})`
+        );
+      }
+    }
+    console.error(
+      `[backup] FAILED (trigger=${trigger}): ` +
+        `code=${error.code || 'BACKUP_FAILED'}, type=${error.name || 'Error'}`
+    );
     throw error;
   } finally {
     inProcessLock = false;

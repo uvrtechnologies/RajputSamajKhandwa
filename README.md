@@ -69,14 +69,8 @@ All three apps run independently with their own `package.json`, `.env`, and dev 
   - `GET    /api/export/excel` — download all records in a round-trip workbook (or an empty-data template)
   - `POST   /api/import/excel/preview` — validate and preview an `.xlsx` / `.xls` workbook without saving
   - `POST   /api/import/excel/confirm` — apply a validated preview, matching existing records by `submissionId`
-- **Automatic daily backup** (`/api/admin/backup`)
-  - `GET  /api/admin/backup/status` — schedule summary, last run and last success (admin JWT)
-  - `GET  /api/admin/backup/history` — most recent runs, newest first (admin JWT)
-  - `POST /api/admin/backup/run` — trigger a backup immediately (admin JWT, `admin`/`superadmin` role)
-  - `POST /api/admin/backup/cron` — external-scheduler entry point, guarded by the `x-backup-secret` header instead of a JWT (see [Automatic daily Excel backup](#automatic-daily-excel-backup-to-google-drive))
 - Security: Helmet, CORS allow-list, Mongo sanitization, bcrypt, JWT, express-rate-limit, mongoose validation + unique indexes
-- DB models: `Family` (submissions), `Admin` (dashboard users), `User` (public accounts), `FamilyKey` (optional key-based gating), `BackupRun` (backup history + durable lock)
-- The daily backup uploads the **same** workbook the admin Excel download produces — one shared builder (`services/familyWorkbook.js`), so the two can never drift apart.
+- DB models: `Family` (submissions), `Admin` (dashboard users), `User` (public accounts), `FamilyKey` (optional key-based gating)
 - On startup, the backend removes a legacy unique index on the main mobile number so it does not block later submissions using that number.
 - Seed scripts: `seed:admin` — creates first superadmin from `.env`
 - Migration scripts: `migrate:mobile`, `migrate:mobile:apply`
@@ -159,34 +153,6 @@ SEED_ADMIN_MOBILE=9876543210
 - If local startup reports `querySrv ETIMEOUT` or `querySrv ECONNREFUSED` for Atlas, add `MONGO_DNS_SERVERS=1.1.1.1,8.8.8.8` to `backend/.env` and restart the backend. If it persists, check your network, VPN, or firewall DNS settings.
 - **Rotate `JWT_SECRET`** and change the seeded admin password before going live. Remove `SEED_ADMIN_PASSWORD` from the host environment after first run.
 
-#### Automatic backup variables (optional)
-
-The daily backup stays completely off until the four Google values are set. **Leave them empty** and the backend behaves exactly as before — the scheduler simply does not start. All of these live on the **backend** only; none are ever sent to the frontend.
-
-```
-# Google Cloud → APIs & Services → Credentials → OAuth client ID → Web application
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
-GOOGLE_REDIRECT_URI=https://developers.google.com/oauthplayground
-# Long-lived refresh token for the Google account that owns the backup folder
-GOOGLE_REFRESH_TOKEN=
-# Destination folder: bare id or the full ".../folders/<id>" share URL
-GOOGLE_DRIVE_FOLDER_ID=
-# drive.file is enough — the app only manages the file it creates
-GOOGLE_DRIVE_SCOPES=https://www.googleapis.com/auth/drive.file
-
-# Schedule
-BACKUP_ENABLED=true
-BACKUP_DAILY_HOUR=2
-BACKUP_TIMEZONE=Asia/Kolkata
-BACKUP_INTERVAL_SECONDS=300
-BACKUP_LOCK_MINUTES=30
-BACKUP_MAX_ATTEMPTS=3
-BACKUP_FILE_NAME=family-details-backup.xlsx
-# Optional: shared secret for an external scheduler hitting POST /api/admin/backup/cron
-BACKUP_CRON_SECRET=
-```
-
 ### `frontend/.env`
 ```
 VITE_API_URL=http://localhost:5000/api
@@ -226,74 +192,6 @@ npm run migrate:mobile:apply      # normalize stored values to E.164 + create th
 
 If the dry run reports duplicates, resolve them **manually** first (decide which account keeps the number, ask the owner to change the other, or correct a mistyped digit). The script refuses to create the unique index while duplicates remain, so it cannot silently drop data.
 
-## Automatic daily Excel backup to Google Drive
-
-The backend can back up the entire family dataset to Google Drive **once a day** by uploading the **exact same workbook** the admin *Excel Download* produces — same sheet name, headers, column order, formatting and dynamic family-member columns. There is one shared generator ([`backend/services/familyWorkbook.js`](backend/services/familyWorkbook.js)) used by both the download and the backup, so the two outputs can never drift apart.
-
-**Scheduled time:** `02:00 Asia/Kolkata` (`BACKUP_DAILY_HOUR=2`, `BACKUP_TIMEZONE=Asia/Kolkata`). If the host is asleep or restarting at 02:00, the backup runs at the first check after it wakes — the schedule is decided from the last successful run stored in MongoDB, not from an in-memory timer, so it survives restarts (important on Render's free tier).
-
-### How it works
-
-1. On boot the backend calls `startBackupScheduler()`. If Drive is not configured it logs which variables are missing and does nothing else.
-2. Every `BACKUP_INTERVAL_SECONDS` (default 300s) the scheduler checks MongoDB: *has today's backup succeeded yet?* If not (and the local hour ≥ `BACKUP_DAILY_HOUR`), it runs one.
-3. A run generates the workbook, then **updates the single file** `family-details-backup.xlsx` in the configured folder (creating it only the first time), and verifies Drive reports the same byte count that was uploaded.
-4. Success requires a Drive file id **and** a matching size. Anything else is recorded as `failed` and the previous good backup is left untouched.
-
-### Google Cloud / OAuth setup (one-time)
-
-1. In [Google Cloud Console](https://console.cloud.google.com/) create (or pick) a project and **enable the Google Drive API**.
-2. **APIs & Services → OAuth consent screen** — configure it (External is fine). Add the Google account that owns the backup folder as a **Test user** so the refresh token does not expire while the app is in "Testing".
-3. **APIs & Services → Credentials → Create credentials → OAuth client ID → Web application**. Add `https://developers.google.com/oauthplayground` as an authorised **redirect URI**. Copy the **Client ID** and **Client secret** into `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`.
-4. Mint a refresh token with the [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/):
-   - Gear icon (top right) → tick **Use your own OAuth credentials** → paste the Client ID + secret.
-   - In Step 1 select the scope `https://www.googleapis.com/auth/drive.file` → **Authorize APIs** → sign in with the folder owner.
-   - In Step 2 click **Exchange authorization code for tokens** → copy the **Refresh token** into `GOOGLE_REFRESH_TOKEN`.
-5. In Google Drive create a folder for backups (e.g. `Family Backups`), share it with the same account, and copy its id from the URL `https://drive.google.com/drive/folders/<THIS_ID>` into `GOOGLE_DRIVE_FOLDER_ID` (a bare id or the full URL both work).
-
-### Scheduler configuration
-
-Two supported setups; **both share the same lock** and cannot overlap.
-
-- **In-process (default, no extra config).** The backend starts the scheduler on boot — nothing else to do beyond the environment variables above. Recommended on any always-on Node host.
-- **External scheduler (belt-and-braces).** Point a platform cron job (Render Cron Job, GitHub Actions, cron-job.org, …) at the protected endpoint once a day at 02:00 Asia/Kolkata:
-
-  ```bash
-  curl -X POST https://<your-backend-host>/api/admin/backup/cron \
-       -H "x-backup-secret: $BACKUP_CRON_SECRET"
-  ```
-
-  Set `BACKUP_CRON_SECRET` to a long random string on the backend. If it is unset the endpoint returns `503`; a wrong/missing secret returns `401`. Runs may be triggered more often than daily — the scheduler/lock simply no-ops when today's backup already succeeded.
-
-### Endpoints
-
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/admin/backup/status` | admin JWT | Config summary, last run, last success |
-| `GET` | `/api/admin/backup/history?limit=20` | admin JWT | Recent runs, newest first |
-| `POST` | `/api/admin/backup/run` | admin JWT (`admin`/`superadmin`) | Run a backup now |
-| `POST` | `/api/admin/backup/cron` | `x-backup-secret` header | External-scheduler trigger |
-
-`GET /status` reports whether Drive is configured and lists **missing variable names** (never their values), plus the resolved schedule — the quickest way to confirm the feature is live.
-
-### Reliability & security
-
-- **No overlapping runs** — an in-process guard plus a durable `BackupRun` row with `status: 'running'` (stale after `BACKUP_LOCK_MINUTES`). A second attempt returns `409`.
-- **Never a false success** — the run is only marked `success` after Drive returns a file id and the stored byte count matches the uploaded buffer (`UPLOAD_SIZE_MISMATCH` otherwise).
-- **Retries with backoff** — up to `BACKUP_MAX_ATTEMPTS` (default 3), backing off 1s → 2s → 4s → … capped at 8s.
-- **Start / finish / result / error** are logged (`[backup] …`) and persisted on the `BackupRun` (timestamps, duration, size, record count, attempts, `errorCode`, `errorMessage`).
-- **Failure is visible** — the latest run's `failed` status and error are returned by `GET /status` and `GET /history`; a failed run never overwrites the previous good file.
-- **Secrets stay server-side** — credentials live only in backend env vars; the status endpoint exposes configuration *shape*, never secret values.
-
-### Verifying after deploy
-
-1. `GET https://<backend>/api/admin/backup/status` (with an admin JWT) → `config.driveConfigured` should be `true` and `config.schedule` should read `02:00 Asia/Kolkata`.
-2. `POST https://<backend>/api/admin/backup/run` (admin JWT) → `success: true` with a `run.fileId`; confirm the file appears in the Drive folder.
-3. Download the workbook from the admin *Excel Download* button and open both files side by side — sheet name (`Family Records`), headers, column order and rows must match exactly.
-4. Trigger the run again → the same Drive file is **updated in place** (unchanged file id, no duplicate).
-5. Restart the backend → the logs show `[backup] scheduler started` and a catch-up run only if today's backup had not yet succeeded.
-
-> The backup is only active once the Google variables are set **and** the backend has been redeployed. Until then it is inert and the app runs exactly as before.
-
 ## Deploying to Render
 
 1. **Backend (Web Service)**
@@ -306,9 +204,6 @@ Two supported setups; **both share the same lock** and cannot overlap.
 3. **First deploy checklist**
    - Run `npm run migrate:mobile` (dry run) → resolve any duplicates → `npm run migrate:mobile:apply` to create the unique indexes.
    - Run `npm run seed:admin` once, then remove `SEED_ADMIN_PASSWORD` from the host environment.
-4. **Optional: enable the daily backup**
-   - Add `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `GOOGLE_DRIVE_FOLDER_ID` to the backend service's environment. The in-process scheduler starts automatically on the next deploy.
-   - Render's free tier **sleeps** when idle. The scheduler catches up on wake, but for a guaranteed 02:00 Asia/Kolkata run add a **Render Cron Job** (schedule `0 2 * * *`, timezone Asia/Kolkata) that calls `POST /api/admin/backup/cron` with the `x-backup-secret` header — see [Automatic daily Excel backup](#automatic-daily-excel-backup-to-google-drive).
 
 ### Rollback
 - **Code** — On Render, use *Deploys → Rollback* to redeploy the previous successful build (or revert the commit and redeploy).
@@ -326,10 +221,7 @@ Tests run with Node's built-in runner. Files run one at a time (`--test-concurre
 | 2 | Account mobile numbers are unique (409 on duplicates) | `mobileUniqueness.test.js` |
 | 3 | The Excel round-trip download/preview/confirm still works | `excelTransfer.test.js` |
 | 4 | The admin download workbook is exactly one `Family Records` sheet | `excelTransfer.test.js` |
-| 5 | The backup workbook matches the download workbook (sheet, headers, column order, rows, family members) | `backup.test.js` |
-| 6 | Repeated backups update the same Drive file; failures never report success; runs retry and cannot overlap | `backup.test.js` |
-| 7 | The daily schedule is once per local day (Asia/Kolkata) and survives restarts | `backup.test.js` |
-| 8 | The existing project UI builds cleanly | `cd admin-panel && npm run build` |
+| 5 | The existing project UI builds cleanly | `cd admin-panel && npm run build` |
 
 ## Troubleshooting
 
@@ -376,26 +268,21 @@ project-root/
 ├── backend/                  Express + MongoDB REST API          → port 5000
 │   ├── config/               db.js (mongoose connect)
 │   ├── controllers/          familyController.js, adminController.js, excelController.js,
-│   │                         userController.js, backupController.js
+│   │                         userController.js
 │   ├── middleware/           auth.js (admin JWT + requireRole), userAuth.js, rateLimiter.js, errorHandler.js
-│   ├── models/               Family.js, Admin.js, User.js, FamilyKey.js, BackupRun.js
+│   ├── models/               Family.js, Admin.js, User.js, FamilyKey.js
 │   ├── routes/               familyRoutes.js, adminRoutes.js, userRoutes.js, excelRoutes.js,
-│   │                         backupRoutes.js
 │   ├── services/
 │   │   ├── excelTransfer.js          dashboard round-trip import/export
 │   │   ├── familyExport.js           admin download workbook build
 │   │   ├── familySheet.js            shared "Family Records" sheet builder
-│   │   ├── familyWorkbook.js         shared workbook → XLSX Buffer (download + backup)
+│   │   ├── familyWorkbook.js         shared workbook → XLSX Buffer (admin download)
 │   │   ├── familyRecordSerializer.js
-│   │   ├── backupConfig.js           backup / Drive config from env
-│   │   ├── backupService.js          generate → upload → verify → record
-│   │   ├── backupScheduler.js        restart-safe daily scheduler (Asia/Kolkata)
-│   │   ├── googleDrive.js            Google Drive v3 client (create/update/find/verify)
 │   │   ├── mobileUniqueness.js       audit / normalize / create unique indexes
 │   │   └── removeLegacyMobileNumberIndex.js
 │   ├── scripts/              migrateMobileUniqueness.js
 │   ├── test/                 phone.test.js, mobileUniqueness.test.js, excelTransfer.test.js,
-│   │                         backup.test.js, helpers/db.js
+│   │                         helpers/db.js
 │   ├── utils/                generateKey.js, phone.js (E.164)
 │   ├── seed/                 seedAdmin.js, createTestKeys.js
 │   ├── .env.example

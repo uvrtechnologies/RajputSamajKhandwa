@@ -65,7 +65,10 @@ async function updateBackupFile(drive, { fileId, buffer }) {
 }
 
 async function getFileMetadata(drive, fileId) {
-  const response = await drive.files.get({ fileId, fields: 'id, name, size, modifiedTime' });
+  const response = await drive.files.get({
+    fileId,
+    fields: 'id, name, size, modifiedTime, mimeType, parents, trashed',
+  });
   return response.data;
 }
 

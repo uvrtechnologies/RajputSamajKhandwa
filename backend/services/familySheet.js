@@ -2,9 +2,9 @@
  * Shared definition of the human-readable "Family Records" worksheet used by the
  * admin Excel download (`GET /api/admin/export/excel`).
  *
- * One worksheet, one row per registered family, the main user's columns first
- * and one column group per family member after them. The fields the download
- * must never contain are simply never read here: Name (firstName), Surname,
+ * One worksheet, one row per registered family, the submission ID and main
+ * user's columns first, then one column group per family member. The fields the
+ * download must never contain are simply never read here: Name (firstName), Surname,
  * Nationality, address.sameAsCurrent, children.hasChildren, children.list,
  * submittedAt and status.
  */
@@ -41,6 +41,7 @@ function exportText(value) {
 //
 // `path` is the database field the column was exported from.
 const MAIN_COLUMNS = [
+  { header: 'Submission ID', path: 'submissionId', value: (record) => record.submissionId },
   { header: 'Full Name', path: 'mainMember.fullName', value: (record) => record.mainMember?.fullName },
   { header: 'Date of Birth', path: 'mainMember.dateOfBirth', value: (record) => record.mainMember?.dateOfBirth },
   { header: "Father's Name", path: 'mainMember.fatherName', value: (record) => record.mainMember?.fatherName },

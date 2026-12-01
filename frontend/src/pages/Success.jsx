@@ -6,6 +6,11 @@ export default function Success() {
   const { state } = useLocation();
   const navigate = useNavigate();
 
+  function closeSuccess() {
+    localStorage.removeItem('member_token');
+    navigate('/member/login', { replace: true });
+  }
+
   if (!state) {
     return (
       <MobileShell>
@@ -40,7 +45,7 @@ export default function Success() {
           </div>
 
           <button
-            onClick={() => navigate('/form')}
+            onClick={closeSuccess}
             className="w-full rounded-lg bg-brand-600 text-white font-semibold py-3 hover:bg-brand-700"
           >
             Close
