@@ -33,6 +33,7 @@ beforeEach(async () => {
 
 const SAMPLE_RECORDS = [
   {
+    submissionId: 'SUB-TEST-001',
     mainMember: {
       fullName: 'Umesh Singh',
       dateOfBirth: '1990-05-01',
@@ -62,7 +63,7 @@ async function readStreamLength(stream) {
 }
 
 /** A Drive API double: stores files in memory and can simulate upload failures. */
-function createFakeDrive({ initialFiles = [], failUploads = 0 } = {}) {
+function createFakeDrive({ initialFiles = [], failUploads = 0, omitVerifiedSize = false } = {}) {
   const store = initialFiles.map((file) => ({ ...file }));
   let remainingFailures = failUploads;
   const calls = { list: 0, create: 0, update: 0 };
@@ -86,7 +87,13 @@ function createFakeDrive({ initialFiles = [], failUploads = 0 } = {}) {
         calls.create += 1;
         maybeFail();
         const size = await readStreamLength(media.body);
-        const file = { id: `drive-file-${store.length + 1}`, name: requestBody.name, size: String(size) };
+        const file = {
+          id: `drive-file-${store.length + 1}`,
+          name: requestBody.name,
+          size: String(size),
+          parents: requestBody.parents,
+          mimeType: requestBody.mimeType,
+        };
         store.push(file);
         return { data: { ...file } };
       },
@@ -101,7 +108,10 @@ function createFakeDrive({ initialFiles = [], failUploads = 0 } = {}) {
       },
       async get({ fileId }) {
         const file = store.find((entry) => entry.id === fileId);
-        return { data: file ? { ...file } : null };
+        if (!file) return { data: null };
+        const metadata = { ...file };
+        if (omitVerifiedSize) delete metadata.size;
+        return { data: metadata };
       },
     },
   };
@@ -144,7 +154,14 @@ test('the backup workbook is the same one-sheet layout as the admin download', a
   ];
   assert.deepEqual(headers, expectedHeaders);
 
-  assert.equal(sheet.getRow(2).getCell(1).value, 'Umesh Singh');
+  assert.equal(
+    sheet.getRow(2).getCell(expectedHeaders.indexOf('Submission ID') + 1).value,
+    'SUB-TEST-001'
+  );
+  assert.equal(
+    sheet.getRow(2).getCell(expectedHeaders.indexOf('Full Name') + 1).value,
+    'Umesh Singh'
+  );
 
   // businessWork.* is consolidated into a single "Occupation Detail" column.
   const detailCell = sheet.getRow(2).getCell(expectedHeaders.indexOf('Occupation Detail') + 1).value;
@@ -207,7 +224,13 @@ test('a later run updates the same Drive file instead of duplicating it', async 
   if (!dbReady) return t.skip('MongoDB not available');
 
   const fake = createFakeDrive({
-    initialFiles: [{ id: 'existing-file-id', name: 'family-details-backup.xlsx', size: '1' }],
+    initialFiles: [{
+      id: 'existing-file-id',
+      name: 'family-details-backup.xlsx',
+      size: '1',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      parents: ['test-folder'],
+    }],
   });
   const run = await runBackup({ trigger: 'scheduled', driveClient: fake, config: testConfig() });
 
@@ -216,6 +239,20 @@ test('a later run updates the same Drive file instead of duplicating it', async 
   assert.equal(fake.calls.update, 1);
   assert.equal(fake.calls.create, 0);
   assert.equal(fake.store.length, 1);
+});
+
+test('a Drive upload without verified metadata is recorded as failed', async (t) => {
+  if (!dbReady) return t.skip('MongoDB not available');
+
+  const fake = createFakeDrive({ omitVerifiedSize: true });
+  await assert.rejects(
+    () => runBackup({ trigger: 'manual', driveClient: fake, config: testConfig({ maxAttempts: 1 }) }),
+    (error) => error.code === 'UPLOAD_SIZE_UNVERIFIED'
+  );
+
+  const failed = await BackupRun.findOne({ status: 'failed' }).lean();
+  assert.ok(failed, 'an unverifiable Drive upload must not be recorded as success');
+  assert.equal(await BackupRun.countDocuments({ status: 'success' }), 0);
 });
 
 test('a failing upload is retried and never reported as success', async (t) => {
@@ -253,6 +290,68 @@ test('an already-running backup is refused', async (t) => {
     (error) => error.code === 'ALREADY_RUNNING'
   );
   assert.equal(fake.calls.create, 0);
+});
+
+test('simultaneous backup requests are serialized in this process', async (t) => {
+  if (!dbReady) return t.skip('MongoDB not available');
+
+  const firstDrive = createFakeDrive();
+  const secondDrive = createFakeDrive();
+  const [first, second] = await Promise.allSettled([
+    runBackup({ trigger: 'manual', driveClient: firstDrive, config: testConfig() }),
+    runBackup({ trigger: 'manual', driveClient: secondDrive, config: testConfig() }),
+  ]);
+
+  assert.equal(first.status, 'fulfilled');
+  assert.equal(second.status, 'rejected');
+  assert.equal(second.reason.code, 'ALREADY_RUNNING');
+  assert.equal(firstDrive.calls.create, 1);
+  assert.equal(secondDrive.calls.create, 0);
+});
+
+test('simultaneous backup requests from separate workers are serialized by MongoDB', async (t) => {
+  if (!dbReady) return t.skip('MongoDB not available');
+
+  const servicePath = require.resolve('../services/backupService');
+  const cachedService = require.cache[servicePath];
+  delete require.cache[servicePath];
+  const { runBackup: secondWorkerRunBackup } = require(servicePath);
+  require.cache[servicePath] = cachedService;
+
+  const originalFindOne = BackupRun.findOne;
+  let releaseQueries;
+  let queryCount = 0;
+  const queryBarrier = new Promise((resolve) => {
+    releaseQueries = resolve;
+  });
+  BackupRun.findOne = (filter) => {
+    if (filter && filter.status === 'running') {
+      queryCount += 1;
+      if (queryCount === 2) releaseQueries();
+      return {
+        select() { return this; },
+        lean() { return queryBarrier.then(() => null); },
+      };
+    }
+    return originalFindOne.call(BackupRun, filter);
+  };
+
+  try {
+    const firstDrive = createFakeDrive();
+    const secondDrive = createFakeDrive();
+    const [first, second] = await Promise.allSettled([
+      runBackup({ trigger: 'manual', driveClient: firstDrive, config: testConfig() }),
+      secondWorkerRunBackup({ trigger: 'manual', driveClient: secondDrive, config: testConfig() }),
+    ]);
+
+    const results = [first, second];
+    assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    assert.equal(rejected.reason.code, 'ALREADY_RUNNING');
+    assert.equal(firstDrive.calls.create + secondDrive.calls.create, 1);
+  } finally {
+    BackupRun.findOne = originalFindOne;
+  }
 });
 
 test('a disabled backup and an unconfigured Drive are both refused', async (t) => {

@@ -11,6 +11,11 @@ export default function Success() {
     navigate('/member/login', { replace: true });
   }
 
+  function closeSuccess() {
+    localStorage.removeItem('member_token');
+    navigate('/member/login', { replace: true });
+  }
+
   if (!state) {
     return (
       <MobileShell>

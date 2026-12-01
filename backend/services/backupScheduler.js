@@ -62,7 +62,10 @@ async function tick(trigger = 'scheduled') {
     return await runBackup({ trigger, config });
   } catch (error) {
     // Never crash the process on a scheduled failure — it is recorded on the run.
-    console.error(`[backup] scheduled run failed: ${error.code || error.name || ''} ${error.message}`.trim());
+    console.error(
+      `[backup] scheduled run failed: ` +
+        `code=${error.code || 'BACKUP_FAILED'}, type=${error.name || 'Error'}`
+    );
     return null;
   } finally {
     ticking = false;

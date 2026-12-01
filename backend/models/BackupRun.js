@@ -21,6 +21,7 @@ const backupRunSchema = new mongoose.Schema(
     durationMs: { type: Number, default: null },
     fileName: { type: String, default: '' },
     fileId: { type: String, default: '' },
+    lockKey: { type: String, default: null },
     sizeBytes: { type: Number, default: null },
     driveSizeBytes: { type: Number, default: null },
     recordCount: { type: Number, default: null },
@@ -33,5 +34,9 @@ const backupRunSchema = new mongoose.Schema(
 
 backupRunSchema.index({ status: 1, startedAt: -1 });
 backupRunSchema.index({ status: 1, finishedAt: -1 });
+backupRunSchema.index(
+  { lockKey: 1 },
+  { unique: true, partialFilterExpression: { lockKey: { $type: 'string' } } }
+);
 
 module.exports = mongoose.model('BackupRun', backupRunSchema);
